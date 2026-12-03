@@ -6,6 +6,12 @@ focusmask dims your screen except one area, so you can read one part of a page a
 
 The area can follow your cursor, follow it only up and down (handy for code and PDFs), or stay where you put it. Clicks inside the area reach the app below, so you can keep scrolling and selecting text.
 
+## Demo
+
+[![focusmask demo: the screen is dimmed except one band of text, with the settings toolbar at the bottom](demo/poster.jpg)](demo/focusmask-demo.mp4)
+
+Click the image to play the demo video.
+
 ## Features
 
 - **Dimmed screen:** everything outside the area is dimmed, at an opacity from 0.5 to 1.0.
