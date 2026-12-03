@@ -1,0 +1,924 @@
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr::null_mut;
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationOptions,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSCursor, NSEvent, NSEventType, NSFont, NSImage, NSPanel,
+    NSResponder,
+    NSRunningApplication, NSScreen, NSSlider, NSStackView, NSStatusBar, NSStatusItem, NSTextField,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+};
+use objc2_foundation::{NSEdgeInsets, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSValue};
+use objc2_quartz_core::{
+    kCAGravityResizeAspect, CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CAShapeLayer, CATransaction,
+};
+
+const HELP: &str = "focusmask: dim the screen except one area.
+
+Options:
+  -o, --opacity <0.5-1.0>  mask opacity (default 0.75)
+  -w, --width <px>         visible area width (default 1200)
+  -h, --height <px>        visible area height (default 160)
+      --no-follow          do not follow the cursor at start
+      --follow             follow every cursor movement (default: up and down only)
+      --all-displays       dim the other displays too
+      --quiet              Do Not Disturb while the mask is on (see below)
+      --show               show the mask at start
+      --mode               open focus mode at start
+
+Ctrl+Option+Z steps through: off, on, settings, off.
+A click on the menu bar icon opens or closes settings.
+When on, clicks inside the area reach the app below. Outside the area:
+  click              open settings
+  drag               select a new area
+Settings shows a toolbar at the bottom of the screen. In settings:
+  drag outside       select a new area
+  drag the area      move it
+  click outside      close settings
+  F                  mask and area on / off (a new area turns them on)
+  V                  vertical follow on / off: follow the cursor up and down only (default)
+  C                  follow every cursor movement on / off
+  D                  dim all displays on / off
+  N                  Do Not Disturb while the mask is on, on / off
+  Z                  zen: show a copy of the area in the middle of the display.
+                     Esc or a click leaves zen. Needs the Screen Recording permission:
+                     focusmask asks for it at start, and Z without it turns the mask off
+                     and opens that page of System Settings.
+  Right/Left         more / less opacity
+  Up/Down            taller / shorter area
+  Esc                close settings, keep the mask
+C and V turn each other off. The area always stays inside its display.
+
+Do Not Disturb runs two Shortcuts you create once in the Shortcuts app:
+\"focusmask on\" (Set Focus: turn Do Not Disturb on) and
+\"focusmask off\" (Set Focus: turn Do Not Disturb off).";
+
+// Action ids, shared by focus mode keys, toolbar buttons and the menu bar icon.
+const MASK: u32 = 1;
+const FOLLOW: u32 = 2;
+const LOCK: u32 = 3;
+const MORE_OPACITY: u32 = 4;
+const LESS_OPACITY: u32 = 5;
+const TALLER: u32 = 6;
+const SHORTER: u32 = 7;
+const QUIT: u32 = 8;
+const MODE: u32 = 9;
+const CYCLE: u32 = 10;
+const ALL: u32 = 11;
+const QUIET: u32 = 12;
+const ZEN: u32 = 13;
+
+// Focus mode keys: (key code, action id).
+const KEYS: [(u16, u32); 11] = [
+    (3, MASK),
+    (8, FOLLOW),
+    (9, LOCK),
+    (2, ALL),    // D
+    (45, QUIET), // N
+    (6, ZEN),    // Z
+    (124, MORE_OPACITY),
+    (123, LESS_OPACITY),
+    (126, TALLER),
+    (125, SHORTER),
+    (53, MODE), // Esc
+];
+
+const MIN_SIZE: f64 = 20.0;
+const MIN_OPACITY: f32 = 0.5;
+// Seconds the zen copy takes to slide to the middle and back.
+const ZEN_SLIDE: f64 = 0.15;
+// Corner radius of the hole in the mask and of the zen copy.
+const RADIUS: f64 = 10.0;
+
+struct Drag {
+    start: NSPoint,
+    // Some(area center at start): the drag moves the area. None: it selects a new area.
+    moving: Option<NSPoint>,
+    // Follow state before the drag, restored after a plain click.
+    follow: bool,
+    changed: bool,
+}
+
+struct App {
+    // Dims the screen. Takes clicks outside the area; clicks inside reach the app below.
+    mask: Retained<FmPanel>,
+    // The dim layer covers the display except a rounded hole over the area. Its shadow falls
+    // into the hole, so the hole looks punched through. The glow layer adds light around it.
+    dim: Retained<CAShapeLayer>,
+    glow: Retained<CALayer>,
+    // Holds the glow, clipped to the dimmed part. A mask on the glow layer itself does not clip its shadow.
+    glow_box: Retained<CALayer>,
+    glow_clip: Retained<CAShapeLayer>,
+    // One fully dimmed panel per other display, when dimming all displays.
+    others: Vec<Retained<FmPanel>>,
+    // Settings only: a nearly clear full screen window that takes drags.
+    select: Retained<FmWindow>,
+    // Zen only: a dark window with a copy of the area in its middle.
+    zen_win: Retained<FmWindow>,
+    zen_bg: Retained<CALayer>,
+    zen_img: Retained<CALayer>,
+    // Hides the zen window once the copy has slid back.
+    zen_timer: *mut c_void,
+    // Settings only: toolbar at the bottom of the screen.
+    toolbar: Retained<FmPanel>,
+    // Buttons for: mask, follow, lock, all displays, quiet, zen.
+    toggles: Vec<Retained<NSButton>>,
+    slider: Retained<NSSlider>,
+    status: Retained<NSStatusItem>,
+    _target: Retained<Target>,
+    prev_app: Option<Retained<NSRunningApplication>>,
+    // Visible area: center and size, in global screen coordinates.
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    opacity: f32,
+    // Follow the cursor. With lock_x set, only up and down (vertical follow).
+    follow: bool,
+    lock_x: Option<f64>,
+    all: bool,
+    quiet: bool,
+    // Whether the "focusmask on" Shortcut ran last.
+    dnd_on: bool,
+    visible: bool,
+    mode: bool,
+    zen: bool,
+    drag: Option<Drag>,
+    last_mouse: NSPoint,
+    timer: *mut c_void,
+}
+
+thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
+
+fn with_app(f: impl FnOnce(&mut App)) {
+    APP.with(|c| f(c.borrow_mut().as_mut().unwrap()));
+}
+
+// Receives actions from toolbar buttons, the opacity slider and the menu bar icon.
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FocusMaskTarget"]
+    struct Target;
+
+    impl Target {
+        #[unsafe(method(act:))]
+        fn act(&self, sender: &AnyObject) {
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            dispatch(tag as u32);
+        }
+
+        #[unsafe(method(slide:))]
+        fn slide(&self, slider: &NSSlider) {
+            with_app(|a| {
+                a.opacity = slider.doubleValue() as f32;
+                layout(a);
+                sync(a);
+            });
+        }
+    }
+);
+
+// Borderless window that can take keys. Mouse drags only matter on the select window.
+define_class!(
+    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FocusMaskWindow"]
+    struct FmWindow;
+
+    impl FmWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, e: &NSEvent) {
+            if let Some(&(_, id)) = KEYS.iter().find(|(k, _)| *k == e.keyCode()) {
+                dispatch(id);
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _e: &NSEvent) {
+            with_app(|a| {
+                if a.zen {
+                    set_zen(a, false);
+                    sync(a);
+                } else {
+                    start_drag(a);
+                }
+            });
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, _e: &NSEvent) {
+            with_app(drag_to);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _e: &NSEvent) {
+            with_app(end_drag);
+        }
+    }
+);
+
+// Panel that does not take focus from the app you are reading in. Used for the toolbar and the mask.
+define_class!(
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FocusMaskPanel"]
+    struct FmPanel;
+
+    impl FmPanel {
+        // The mask handles mouse events here, so the first click works while another app is active.
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, e: &NSEvent) {
+            let is_mask = APP.with(|c| {
+                c.borrow().as_ref().is_some_and(|a| std::ptr::eq(self, &*a.mask) || a.others.iter().any(|o| std::ptr::eq(self, &**o)))
+            });
+            match e.r#type() {
+                NSEventType::LeftMouseDown if is_mask => with_app(start_drag),
+                NSEventType::LeftMouseDragged if is_mask => with_app(drag_to),
+                NSEventType::LeftMouseUp if is_mask => with_app(end_drag),
+                _ => unsafe { msg_send![super(self), sendEvent: e] },
+            }
+        }
+    }
+);
+
+// ---- Carbon global hotkey (no Accessibility permission needed) ----
+#[repr(C)]
+struct EventHotKeyID {
+    signature: u32,
+    id: u32,
+}
+#[repr(C)]
+struct EventTypeSpec {
+    class: u32,
+    kind: u32,
+}
+type HotkeyFn = extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn GetApplicationEventTarget() -> *mut c_void;
+    fn InstallEventHandler(t: *mut c_void, h: HotkeyFn, n: usize, l: *const EventTypeSpec, u: *mut c_void, r: *mut *mut c_void) -> i32;
+    fn RegisterEventHotKey(code: u32, mods: u32, id: EventHotKeyID, t: *mut c_void, opts: u32, r: *mut *mut c_void) -> i32;
+}
+
+// ---- CoreFoundation timer, used only while following the cursor ----
+type TimerCb = extern "C" fn(*mut c_void, *mut c_void);
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRunLoopGetMain() -> *mut c_void;
+    fn CFRunLoopTimerCreate(a: *const c_void, fire: f64, interval: f64, flags: usize, order: isize, cb: TimerCb, ctx: *mut c_void) -> *mut c_void;
+    fn CFRunLoopAddTimer(rl: *mut c_void, t: *mut c_void, mode: *const c_void);
+    fn CFRunLoopTimerSetNextFireDate(t: *mut c_void, date: f64);
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    static kCFRunLoopCommonModes: *const c_void;
+}
+
+// ---- Screen Recording permission, needed by zen ----
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+const fn fourcc(s: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*s)
+}
+
+fn mtm() -> MainThreadMarker {
+    MainThreadMarker::new().unwrap()
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+    NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(0.0), h.max(0.0)))
+}
+
+fn contains(r: NSRect, p: NSPoint) -> bool {
+    p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height
+}
+
+fn area(a: &App) -> NSRect {
+    rect(a.cx - a.w / 2.0, a.cy - a.h / 2.0, a.w, a.h)
+}
+
+// Moves the visible area to the cursor when following.
+fn update(a: &mut App, force: bool) {
+    if a.follow {
+        let m = NSEvent::mouseLocation();
+        if !force && m.x == a.last_mouse.x && m.y == a.last_mouse.y {
+            return;
+        }
+        a.last_mouse = m;
+        a.cx = a.lock_x.unwrap_or(m.x);
+        a.cy = m.y;
+    }
+    layout(a);
+}
+
+fn layout(a: &mut App) {
+    let p = NSPoint::new(a.cx, a.cy);
+    let mut f = a.mask.frame();
+    if !contains(f, p) {
+        // The area is on another display: move the mask there.
+        if let Some(s) = NSScreen::screens(mtm()).iter().find(|s| contains(s.frame(), p)) {
+            f = s.frame();
+            a.mask.setFrame_display(f, true);
+            place_others(a);
+        }
+    }
+    let (sw, sh) = (f.size.width, f.size.height);
+    // Keep the area inside its display.
+    (a.w, a.h) = (a.w.min(sw), a.h.min(sh));
+    a.cx = a.cx.clamp(f.origin.x + a.w / 2.0, f.origin.x + sw - a.w / 2.0);
+    a.cy = a.cy.clamp(f.origin.y + a.h / 2.0, f.origin.y + sh - a.h / 2.0);
+    let x = a.cx - f.origin.x - a.w / 2.0;
+    let y = a.cy - f.origin.y - a.h / 2.0;
+    let hole = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(x, y, a.w, a.h), RADIUS, RADIUS);
+    let dimmed = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sw, sh));
+    // Reversed so the hole stays empty with the non-zero rule that shadow paths use.
+    dimmed.appendBezierPath(&hole.bezierPathByReversingPath());
+    let dimmed = dimmed.CGPath();
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    for l in [&**a.dim, &**a.glow_clip, &*a.glow_box, &*a.glow] {
+        l.setFrame(rect(0.0, 0.0, sw, sh));
+    }
+    a.dim.setPath(Some(&dimmed));
+    a.dim.setShadowPath(Some(&dimmed));
+    // Layer opacity also scales each layer's shadow. The shadow follows the mask opacity;
+    // the glow starts at opacity 0.7 and is full at 1.0.
+    a.dim.setOpacity(a.opacity);
+    a.glow_box.setOpacity(((a.opacity - 0.7) / 0.3).clamp(0.0, 1.0));
+    a.glow_clip.setPath(Some(&dimmed));
+    a.glow.setShadowPath(Some(&hole.CGPath()));
+    CATransaction::commit();
+}
+
+// Drag inside the area moves it; drag outside selects a new area, like Cmd+Shift+5.
+fn start_drag(a: &mut App) {
+    let start = NSEvent::mouseLocation();
+    // With the mask off there is no area to move, so every drag selects a new one.
+    let moving = (a.visible && contains(area(a), start)).then(|| NSPoint::new(a.cx, a.cy));
+    if moving.is_some() { NSCursor::closedHandCursor() } else { NSCursor::crosshairCursor() }.set();
+    a.drag = Some(Drag { start, moving, follow: a.follow, changed: false });
+    a.follow = false;
+    sync(a);
+}
+
+fn end_drag(a: &mut App) {
+    let Some(d) = a.drag.take() else { return };
+    if d.changed {
+        a.lock_x = None;
+    } else {
+        a.follow = d.follow;
+    }
+    match (a.mode, d.changed) {
+        (false, false) => set_mode(a, true), // click outside the area while on: open settings
+        (true, false) if d.moving.is_none() => set_mode(a, false), // click outside in settings: close settings
+        (true, _) => NSCursor::crosshairCursor().set(),
+        (false, true) => NSCursor::arrowCursor().set(),
+    }
+    sync(a);
+}
+
+fn drag_to(a: &mut App) {
+    let Some(d) = a.drag.as_mut() else { return };
+    let m = NSEvent::mouseLocation();
+    if let Some(c) = d.moving {
+        (a.cx, a.cy) = (c.x + m.x - d.start.x, c.y + m.y - d.start.y);
+    } else {
+        let (w, h) = ((m.x - d.start.x).abs(), (m.y - d.start.y).abs());
+        // A plain click keeps the current area.
+        if w < MIN_SIZE || h < MIN_SIZE {
+            return;
+        }
+        (a.cx, a.cy, a.w, a.h) = ((m.x + d.start.x) / 2.0, (m.y + d.start.y) / 2.0, w, h);
+    }
+    d.changed = true;
+    if !a.visible {
+        // A new area turns the mask back on.
+        a.visible = true;
+        sync(a);
+    }
+    layout(a);
+}
+
+// Windows, timer, toolbar buttons and menu bar icon follow the current state.
+fn sync(a: &mut App) {
+    let next = if (a.visible || a.mode) && a.follow && a.drag.is_none() && !a.zen { 0.0 } else { f64::MAX };
+    unsafe { CFRunLoopTimerSetNextFireDate(a.timer, next) };
+    for (b, on) in a.toggles.iter().zip([a.visible, a.follow && a.lock_x.is_none(), a.lock_x.is_some(), a.all, a.quiet, a.zen]) {
+        let color = if on { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
+        b.setContentTintColor(Some(&color));
+    }
+    a.slider.setDoubleValue(a.opacity as f64);
+    let edit = a.mode && !a.zen;
+    let wins: [(&NSWindow, bool); 3] = [(&a.mask, a.visible), (&a.select, edit), (&a.toolbar, edit)];
+    for (win, show) in wins {
+        if show {
+            win.orderFrontRegardless();
+        } else {
+            win.orderOut(None);
+        }
+    }
+    place_others(a);
+    if a.quiet && a.visible != a.dnd_on {
+        a.dnd_on = a.visible;
+        dnd(a.dnd_on, false);
+    } else if !a.quiet && a.dnd_on {
+        a.dnd_on = false;
+        dnd(false, false);
+    }
+    let button = a.status.button(mtm()).unwrap();
+    button.setImage(Some(&symbol(if a.visible { "eye.fill" } else { "eye" })));
+    button.highlight(a.mode);
+}
+
+// Dims every display except the one with the area, when that option is on.
+fn place_others(a: &mut App) {
+    let f = a.mask.frame();
+    let frames: Vec<NSRect> = match a.all && a.visible {
+        true => NSScreen::screens(mtm()).iter().map(|s| s.frame()).filter(|s| *s != f).collect(),
+        false => Vec::new(),
+    };
+    while a.others.len() < frames.len() {
+        a.others.push(new_panel(f, 25));
+    }
+    let dim = NSColor::colorWithWhite_alpha(0.0, a.opacity as f64);
+    for (i, o) in a.others.iter().enumerate() {
+        match frames.get(i) {
+            Some(fr) => {
+                o.setFrame_display(*fr, false);
+                o.setBackgroundColor(Some(&dim));
+                o.orderFrontRegardless();
+            }
+            None => o.orderOut(None),
+        }
+    }
+}
+
+// Runs the user's "focusmask on" or "focusmask off" Shortcut. macOS has no public API to set a Focus.
+fn dnd(on: bool, wait: bool) {
+    let name = if on { "focusmask on" } else { "focusmask off" };
+    let run = move || {
+        let _ = std::process::Command::new("/usr/bin/shortcuts").args(["run", name]).status();
+    };
+    if wait {
+        run();
+    } else {
+        std::thread::spawn(run);
+    }
+}
+
+// Animates one layer property between explicit values. Implicit animations started from the
+// value the layer had at the end of the previous zen, not from the area.
+fn animate(layer: &CALayer, key: &str, from: &AnyObject, to: &AnyObject) {
+    let key = NSString::from_str(key);
+    let anim = CABasicAnimation::animationWithKeyPath(Some(&key));
+    unsafe {
+        anim.setFromValue(Some(from));
+        anim.setToValue(Some(to));
+    }
+    anim.setDuration(ZEN_SLIDE);
+    // Starts slow, speeds up, then slows into the end without going past it.
+    anim.setTimingFunction(Some(&CAMediaTimingFunction::functionWithControlPoints(0.7, 0.0, 0.3, 1.0)));
+    layer.addAnimation_forKey(&anim, Some(&key));
+}
+
+// Slides the zen copy from the area to the middle of the display (or back) and fades the dark background.
+fn zen_slide(a: &App, to_middle: bool) {
+    let f = a.zen_win.frame();
+    let over_area = NSPoint::new(a.cx - f.origin.x, a.cy - f.origin.y);
+    let middle = NSPoint::new(f.size.width / 2.0, f.size.height / 2.0);
+    let (from, to, dark_from, dark_to) = match to_middle {
+        true => (over_area, middle, 0.0, 0.95),
+        false => (middle, over_area, 0.95, 0.0),
+    };
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    a.zen_bg.setFrame(rect(0.0, 0.0, f.size.width, f.size.height));
+    a.zen_bg.setOpacity(dark_to);
+    a.zen_img.setBounds(rect(0.0, 0.0, a.w, a.h));
+    a.zen_img.setPosition(to);
+    let (from, to) = unsafe { (NSValue::valueWithPoint(from), NSValue::valueWithPoint(to)) };
+    animate(&a.zen_img, "position", &from, &to);
+    animate(&a.zen_bg, "opacity", &NSNumber::numberWithFloat(dark_from), &NSNumber::numberWithFloat(dark_to));
+    CATransaction::commit();
+}
+
+extern "C" fn on_zen_done(_: *mut c_void, _: *mut c_void) {
+    with_app(|a| {
+        if !a.zen {
+            a.zen_win.orderOut(None);
+        }
+    });
+}
+
+// Zen: screenshot the area and slide it to the middle of its display.
+fn set_zen(a: &mut App, on: bool) {
+    let was_on = a.zen;
+    a.zen = false;
+    if !on {
+        if was_on {
+            zen_slide(a, false);
+            unsafe { CFRunLoopTimerSetNextFireDate(a.zen_timer, CFAbsoluteTimeGetCurrent() + ZEN_SLIDE) };
+        }
+        if a.mode {
+            a.select.orderFrontRegardless();
+            a.select.makeKeyWindow();
+        }
+        return;
+    }
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        // Without the permission the copy is empty. Turn the mask off so it does not cover System Settings.
+        set_mode(a, false);
+        a.visible = false;
+        let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+        let _ = std::process::Command::new("/usr/bin/open").arg(pane).spawn();
+        return;
+    }
+    // Hide the toolbar so it is not in the screenshot.
+    a.select.orderOut(None);
+    a.toolbar.orderOut(None);
+    let r = area(a);
+    // screencapture uses top-left coordinates from the main display.
+    let top = NSScreen::screens(mtm()).firstObject().map_or(0.0, |s| s.frame().size.height);
+    let region = format!("{},{},{},{}", r.origin.x, top - r.origin.y - r.size.height, r.size.width, r.size.height);
+    let file = std::env::temp_dir().join("focusmask-zen.png");
+    let ok = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-R", &region])
+        .arg(&file)
+        .status()
+        .is_ok_and(|s| s.success());
+    let path = NSString::from_str(&file.to_string_lossy());
+    let Some(img) = ok.then(|| NSImage::initWithContentsOfFile(mtm().alloc(), &path)).flatten() else { return };
+    let f = a.mask.frame();
+    a.zen_win.setFrame_display(f, false);
+    unsafe { a.zen_img.setContents(Some(&img)) };
+    a.zen_img.setContentsScale(a.zen_win.backingScaleFactor());
+    a.zen = true;
+    zen_slide(a, true);
+    a.zen_win.orderFrontRegardless();
+    a.zen_win.makeKeyWindow();
+}
+
+fn set_mode(a: &mut App, on: bool) {
+    a.mode = on;
+    let app = NSApplication::sharedApplication(mtm());
+    if on {
+        a.prev_app = NSWorkspace::sharedWorkspace().frontmostApplication();
+        a.visible = true;
+        // Select window and toolbar go on the display under the cursor.
+        let m = NSEvent::mouseLocation();
+        let s = NSScreen::screens(mtm()).iter().map(|s| s.frame()).find(|f| contains(*f, m)).unwrap_or(a.mask.frame());
+        a.select.setFrame_display(s, true);
+        let tw = a.toolbar.frame().size.width;
+        a.toolbar.setFrameOrigin(NSPoint::new(s.origin.x + (s.size.width - tw) / 2.0, s.origin.y + 80.0));
+        layout(a);
+        sync(a);
+        a.select.makeKeyWindow();
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        NSCursor::crosshairCursor().set();
+    } else {
+        a.drag = None;
+        NSCursor::arrowCursor().set();
+        // Give focus back only if the user did not already click another app.
+        if let Some(p) = a.prev_app.take().filter(|_| app.isActive()) {
+            p.activateWithOptions(NSApplicationActivationOptions::empty());
+        }
+    }
+}
+
+extern "C" fn on_tick(_: *mut c_void, _: *mut c_void) {
+    with_app(|a| update(a, false));
+}
+
+extern "C" fn on_hotkey(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
+    dispatch(CYCLE);
+    0
+}
+
+fn dispatch(id: u32) {
+    with_app(|a| {
+        match id {
+            MASK => a.visible = !a.visible,
+            // No follow, follow, or vertical follow: never both.
+            FOLLOW => (a.follow, a.lock_x) = (!(a.follow && a.lock_x.is_none()), None),
+            LOCK if a.lock_x.is_some() => (a.follow, a.lock_x) = (false, None),
+            LOCK => (a.follow, a.lock_x) = (true, Some(a.cx)),
+            MORE_OPACITY => a.opacity = (a.opacity + 0.05).min(1.0),
+            LESS_OPACITY => a.opacity = (a.opacity - 0.05).max(MIN_OPACITY),
+            TALLER => a.h += 20.0,
+            SHORTER => a.h = (a.h - 20.0).max(MIN_SIZE),
+            ALL => a.all = !a.all,
+            QUIET => a.quiet = !a.quiet,
+            QUIT => {
+                if a.dnd_on {
+                    dnd(false, true);
+                }
+                std::process::exit(0)
+            }
+            ZEN | MODE if a.zen => set_zen(a, false),
+            ZEN => set_zen(a, true),
+            MODE => set_mode(a, !a.mode),
+            // off -> on -> settings -> off
+            CYCLE if a.mode => {
+                set_mode(a, false);
+                a.visible = false;
+            }
+            CYCLE if a.visible => set_mode(a, true),
+            CYCLE => a.visible = true,
+            _ => {}
+        }
+        update(a, true);
+        sync(a);
+    });
+}
+
+fn symbol(name: &str) -> Retained<NSImage> {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None).unwrap()
+}
+
+// Shared setup: transparent, borderless, on every Space, above the Dock and the menu bar.
+fn setup(win: &NSWindow, level: isize) {
+    unsafe { win.setReleasedWhenClosed(false) };
+    win.setHidesOnDeactivate(false);
+    win.setOpaque(false);
+    win.setHasShadow(false);
+    win.setBackgroundColor(Some(&NSColor::clearColor()));
+    win.setLevel(level);
+    win.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    win.contentView().unwrap().setWantsLayer(true);
+}
+
+fn new_window(frame: NSRect, level: isize) -> Retained<FmWindow> {
+    let win: Retained<FmWindow> = unsafe {
+        msg_send![
+            FmWindow::alloc(mtm()),
+            initWithContentRect: frame,
+            styleMask: NSWindowStyleMask::Borderless,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
+    };
+    setup(&win, level);
+    win
+}
+
+fn new_panel(frame: NSRect, level: isize) -> Retained<FmPanel> {
+    let win: Retained<FmPanel> = unsafe {
+        msg_send![
+            FmPanel::alloc(mtm()),
+            initWithContentRect: frame,
+            styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
+    };
+    setup(&win, level);
+    win
+}
+
+struct Toolbar {
+    win: Retained<FmPanel>,
+    toggles: Vec<Retained<NSButton>>,
+    slider: Retained<NSSlider>,
+}
+
+// Dark rounded bar, like the Cmd+Shift+5 screenshot bar.
+fn build_toolbar(target: &Target, opacity: f32) -> Toolbar {
+    let mtm = mtm();
+    let stack = NSStackView::new(mtm);
+    stack.setSpacing(18.0);
+    stack.setEdgeInsets(NSEdgeInsets { top: 12.0, left: 16.0, bottom: 12.0, right: 16.0 });
+
+    let icon_button = |icon: &str, id: u32| {
+        let b = unsafe { NSButton::buttonWithImage_target_action(&symbol(icon), Some(target), Some(sel!(act:)), mtm) };
+        b.setBordered(false);
+        b.setTag(id as isize);
+        b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        b
+    };
+    stack.addArrangedSubview(&icon_button("xmark.circle.fill", MODE));
+
+    let mut toggles = Vec::new();
+    for (id, title, icon) in [
+        (MASK, "Mask  F", "eye"),
+        (FOLLOW, "Follow  C", "cursorarrow.motionlines"),
+        (LOCK, "Vertical  V", "arrow.up.and.down"),
+        (ALL, "All displays  D", "display.2"),
+        (QUIET, "Quiet  N", "moon.fill"),
+        (ZEN, "Zen  Z", "text.viewfinder"),
+    ] {
+        let b = unsafe {
+            NSButton::buttonWithTitle_image_target_action(&NSString::from_str(title), &symbol(icon), Some(target), Some(sel!(act:)), mtm)
+        };
+        b.setBordered(false);
+        b.setTag(id as isize);
+        stack.addArrangedSubview(&b);
+        toggles.push(b);
+    }
+
+    let slider = unsafe { NSSlider::sliderWithValue_minValue_maxValue_target_action(opacity as f64, MIN_OPACITY as f64, 1.0, Some(target), Some(sel!(slide:)), mtm) };
+    slider.widthAnchor().constraintEqualToConstant(110.0).setActive(true);
+    stack.addArrangedSubview(&NSTextField::labelWithString(&NSString::from_str("Opacity  \u{2190} \u{2192}"), mtm));
+    stack.addArrangedSubview(&slider);
+
+    let hint = NSTextField::labelWithString(&NSString::from_str("Drag to select  \u{00b7}  drag area to move  \u{00b7}  \u{2191} \u{2193} height  \u{00b7}  Esc"), mtm);
+    hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    stack.addArrangedSubview(&hint);
+    stack.addArrangedSubview(&icon_button("power", QUIT));
+
+    let size = stack.fittingSize();
+    let frame = rect(0.0, 0.0, size.width, size.height);
+    let win = new_panel(frame, 27);
+    win.setHasShadow(true);
+    let bar = NSVisualEffectView::initWithFrame(mtm.alloc(), frame);
+    bar.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    bar.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    bar.setState(NSVisualEffectState::Active);
+    bar.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    bar.setWantsLayer(true);
+    let layer = bar.layer().unwrap();
+    layer.setCornerRadius(12.0);
+    layer.setMasksToBounds(true);
+    stack.setFrame(frame);
+    bar.addSubview(&stack);
+    bar.layoutSubtreeIfNeeded();
+    win.setContentView(Some(&bar));
+    Toolbar { win, toggles, slider }
+}
+
+fn arg<T: std::str::FromStr>(v: Option<String>, name: &str) -> T {
+    v.and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        eprintln!("bad value for {name}\n\n{HELP}");
+        std::process::exit(2)
+    })
+}
+
+fn main() {
+    let (mut opacity, mut w, mut h, mut follow, mut lock, mut show) = (0.75f32, 1200.0, 160.0, true, true, false);
+    let (mut mode, mut all, mut quiet) = (false, false, false);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-o" | "--opacity" => opacity = arg::<f32>(args.next(), &a).clamp(MIN_OPACITY, 1.0),
+            "-w" | "--width" => w = arg(args.next(), &a),
+            "-h" | "--height" => h = arg(args.next(), &a),
+            "--no-follow" => (follow, lock) = (false, false),
+            "--follow" => (follow, lock) = (true, false),
+            "--all-displays" => all = true,
+            "--quiet" => quiet = true,
+            "--show" => show = true,
+            "--mode" => mode = true,
+            s if s.starts_with("-psn") => {} // added by Finder on some launches
+            _ => {
+                println!("{HELP}");
+                std::process::exit(if a == "--help" { 0 } else { 2 });
+            }
+        }
+    }
+
+    // Ask for Screen Recording at start, before the mask can cover the system prompt.
+    unsafe { CGRequestScreenCaptureAccess() };
+    let mtm = mtm();
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    // Levels: 25 is NSStatusWindowLevel, above the Dock and the menu bar.
+    // macOS passes clicks on the clear area to the app below; the dimmed bars take them.
+    let mask = new_panel(NSScreen::mainScreen(mtm).unwrap().frame(), 25);
+    let mask_layer = mask.contentView().unwrap().layer().unwrap();
+    let dim = CAShapeLayer::new();
+    dim.setFillColor(Some(&NSColor::blackColor().CGColor()));
+    dim.setShadowColor(Some(&NSColor::blackColor().CGColor()));
+    dim.setShadowOpacity(0.8);
+    dim.setShadowRadius(6.0);
+    dim.setShadowOffset(NSSize::new(0.0, -2.0));
+    mask_layer.addSublayer(&dim);
+    // White shadow of the hole, clipped to the dimmed part: a soft glow around the hole.
+    let glow = CALayer::new();
+    glow.setShadowColor(Some(&NSColor::whiteColor().CGColor()));
+    glow.setShadowOpacity(0.25);
+    glow.setShadowRadius(14.0);
+    glow.setShadowOffset(NSSize::new(0.0, 0.0));
+    let glow_clip = CAShapeLayer::new();
+    let glow_box = CALayer::new();
+    unsafe { glow_box.setMask(Some(&glow_clip)) };
+    glow_box.addSublayer(&glow);
+    mask_layer.addSublayer(&glow_box);
+
+    let select = new_window(rect(0.0, 0.0, 100.0, 100.0), 26);
+    // macOS passes clicks on fully clear pixels to the app below; a nearly clear background keeps them here.
+    select.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.01)));
+
+    let zen_win = new_window(rect(0.0, 0.0, 100.0, 100.0), 28);
+    // Nearly clear, so the window still takes clicks while the dark background fades.
+    zen_win.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.01)));
+    let zen_layer = zen_win.contentView().unwrap().layer().unwrap();
+    let zen_bg = CALayer::new();
+    zen_bg.setBackgroundColor(Some(&NSColor::blackColor().CGColor()));
+    zen_layer.addSublayer(&zen_bg);
+    let zen_img = CALayer::new();
+    zen_img.setContentsGravity(unsafe { kCAGravityResizeAspect });
+    zen_img.setCornerRadius(RADIUS);
+    zen_img.setMasksToBounds(true);
+    zen_layer.addSublayer(&zen_img);
+
+    let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
+    let tb = build_toolbar(&target, opacity);
+
+    // Menu bar icon: a click opens or closes focus mode.
+    let status = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0); // NSVariableStatusItemLength
+    let button = status.button(mtm).unwrap();
+    button.setTag(MODE as isize);
+    unsafe {
+        button.setTarget(Some(&target));
+        button.setAction(Some(sel!(act:)));
+    }
+
+    let timer = unsafe {
+        let t = CFRunLoopTimerCreate(null_mut(), f64::MAX, 1.0 / 120.0, 0, 0, on_tick, null_mut());
+        CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+        t
+    };
+
+    let zen_timer = unsafe {
+        let t = CFRunLoopTimerCreate(null_mut(), f64::MAX, 1e9, 0, 0, on_zen_done, null_mut());
+        CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+        t
+    };
+
+    let m = NSEvent::mouseLocation();
+    let mut a = App {
+        mask,
+        dim,
+        glow,
+        glow_box,
+        glow_clip,
+        others: Vec::new(),
+        select,
+        zen_win,
+        zen_bg,
+        zen_img,
+        zen_timer,
+        toolbar: tb.win,
+        toggles: tb.toggles,
+        slider: tb.slider,
+        status,
+        _target: target,
+        prev_app: None,
+        cx: m.x,
+        cy: m.y,
+        w,
+        h,
+        opacity,
+        follow,
+        lock_x: if lock { Some(m.x) } else { None },
+        all,
+        quiet,
+        dnd_on: false,
+        visible: show,
+        mode: false,
+        zen: false,
+        drag: None,
+        last_mouse: NSPoint::new(f64::NAN, f64::NAN),
+        timer,
+    };
+    update(&mut a, true);
+    sync(&mut a);
+    APP.with(|c| *c.borrow_mut() = Some(a));
+    if mode {
+        dispatch(MODE);
+    }
+
+    unsafe {
+        let target = GetApplicationEventTarget();
+        let spec = EventTypeSpec { class: fourcc(b"keyb"), kind: 5 }; // kEventHotKeyPressed
+        InstallEventHandler(target, on_hotkey, 1, &spec, null_mut(), null_mut());
+        let hk = EventHotKeyID { signature: fourcc(b"fmsk"), id: CYCLE };
+        // Ctrl+Option+Z: key code 6, controlKey | optionKey
+        if RegisterEventHotKey(6, 4096 | 2048, hk, target, 0, &mut null_mut()) != 0 {
+            eprintln!("could not register Ctrl+Option+Z (taken by another app?)");
+        }
+    }
+    app.run();
+}

@@ -1,0 +1,4 @@
+/target
+.DS_Store
+# Signed Shortcuts carry the signer's certificate: build them locally with shortcuts/make.sh.
+/shortcuts/*.shortcut
