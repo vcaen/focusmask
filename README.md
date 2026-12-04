@@ -4,7 +4,7 @@
 
 focusmask dims your screen except one area, so you can read one part of a page at a time. It is a macOS menu bar app written in Rust. The release binary is about 420 KB and uses almost no CPU while the area stands still.
 
-The area can follow your cursor, follow it only up and down (handy for code and PDFs), or stay where you put it. Clicks inside the area reach the app below, so you can keep scrolling and selecting text.
+The area can follow your cursor, follow it only up and down (handy for code and PDFs), or stay where you put it. While the mouse is inside the area, keys and clicks reach the app below, so you can keep scrolling, typing and selecting text.
 
 ## Demo
 
@@ -52,8 +52,15 @@ To start focusmask when you log in, add it in **System Settings → General → 
 Ctrl+Option+Z steps through three states:
 
 1. **Off:** nothing on screen.
-2. **On:** the mask is on. Clicks inside the area reach the app below.
+2. **On:** the mask is on.
 3. **Settings:** the mask is on, the toolbar shows, and you can select or move the area.
+
+In both on and settings, the mouse position decides who gets your keys and clicks:
+
+- **Mouse inside the area:** the app below gets them.
+- **Mouse outside the area:** focusmask gets them.
+
+Ctrl+Option+Z always reaches focusmask.
 
 A click on the menu bar icon opens or closes settings.
 
@@ -67,12 +74,12 @@ When the mask is on:
 In settings:
 
 - **Drag outside the area:** selects a new area. With the mask off, a drag anywhere selects a new area and turns the mask back on.
-- **Drag the area:** moves it.
+- **Drag the round handle at the bottom right corner of the area:** moves the area.
 - **Click outside the area:** closes settings and keeps the mask on.
 
 Dragging a new area turns following off, so the area stays where you put it.
 
-### Keys in settings
+### Keys (mouse outside the area)
 
 | Key | Action |
 | --- | --- |
@@ -84,7 +91,7 @@ Dragging a new area turns following off, so the area stays where you put it.
 | Z | Zen on / off |
 | Right / Left | More / less opacity |
 | Up / Down | Taller / shorter area |
-| Esc | Close settings (or leave zen) |
+| Esc | Open or close settings (or leave zen) |
 
 C and V turn each other off.
 

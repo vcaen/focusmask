@@ -6,12 +6,12 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationOptions,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSCursor, NSEvent, NSEventType, NSFont, NSImage, NSPanel,
     NSResponder,
-    NSRunningApplication, NSScreen, NSSlider, NSStackView, NSStatusBar, NSStatusItem, NSTextField,
+    NSScreen, NSSlider, NSStackView, NSStatusBar, NSStatusItem, NSTextField,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSEdgeInsets, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSValue};
 use objc2_quartz_core::{
@@ -34,13 +34,15 @@ Options:
 
 Ctrl+Option+Z steps through: off, on, settings, off.
 A click on the menu bar icon opens or closes settings.
-When on, clicks inside the area reach the app below. Outside the area:
+Keys and clicks reach focusmask while the mouse is outside the area, and the app
+below while it is inside. When on, outside the area:
   click              open settings
   drag               select a new area
-Settings shows a toolbar at the bottom of the screen. In settings:
-  drag outside       select a new area
-  drag the area      move it
-  click outside      close settings
+Settings shows a toolbar at the bottom of the screen. In settings, outside the area:
+  drag               select a new area
+  drag the handle    move the area (the round handle at its bottom right corner)
+  click              close settings
+Keys, when on or in settings, with the mouse outside the area:
   F                  mask and area on / off (a new area turns them on)
   V                  vertical follow on / off: follow the cursor up and down only (default)
   C                  follow every cursor movement on / off
@@ -52,7 +54,7 @@ Settings shows a toolbar at the bottom of the screen. In settings:
                      and opens that page of System Settings.
   Right/Left         more / less opacity
   Up/Down            taller / shorter area
-  Esc                close settings, keep the mask
+  Esc                open or close settings, keep the mask
 C and V turn each other off. The area always stays inside its display.
 
 Do Not Disturb runs two Shortcuts you create once in the Shortcuts app:
@@ -95,6 +97,8 @@ const MIN_OPACITY: f32 = 0.5;
 const ZEN_SLIDE: f64 = 0.15;
 // Corner radius of the hole in the mask and of the zen copy.
 const RADIUS: f64 = 10.0;
+// Diameter of the round handle that moves the area in settings.
+const HANDLE: f64 = 18.0;
 
 struct Drag {
     start: NSPoint,
@@ -115,12 +119,17 @@ struct App {
     // Holds the glow, clipped to the dimmed part. A mask on the glow layer itself does not clip its shadow.
     glow_box: Retained<CALayer>,
     glow_clip: Retained<CAShapeLayer>,
+    // A 1 pt line just outside the hole, between the area and the glow.
+    edge: Retained<CAShapeLayer>,
     // One fully dimmed panel per other display, when dimming all displays.
     others: Vec<Retained<FmPanel>>,
-    // Settings only: a nearly clear full screen window that takes drags.
-    select: Retained<FmWindow>,
+    // Settings only: a full screen window that takes drags everywhere except inside the area.
+    select: Retained<FmPanel>,
+    // Nearly clear fill of the select window, with a hole over the area and the handle filled in.
+    catch: Retained<CAShapeLayer>,
+    handle: Retained<CAShapeLayer>,
     // Zen only: a dark window with a copy of the area in its middle.
-    zen_win: Retained<FmWindow>,
+    zen_win: Retained<FmPanel>,
     zen_bg: Retained<CALayer>,
     zen_img: Retained<CALayer>,
     // Hides the zen window once the copy has slid back.
@@ -132,7 +141,6 @@ struct App {
     slider: Retained<NSSlider>,
     status: Retained<NSStatusItem>,
     _target: Retained<Target>,
-    prev_app: Option<Retained<NSRunningApplication>>,
     // Visible area: center and size, in global screen coordinates.
     cx: f64,
     cy: f64,
@@ -185,14 +193,15 @@ define_class!(
     }
 );
 
-// Borderless window that can take keys. Mouse drags only matter on the select window.
+// Borderless panel that takes keys and clicks without activating focusmask, so the app you
+// read in stays active. Used for every window.
 define_class!(
-    #[unsafe(super(NSWindow, NSResponder, NSObject))]
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "FocusMaskWindow"]
-    struct FmWindow;
+    #[name = "FocusMaskPanel"]
+    struct FmPanel;
 
-    impl FmWindow {
+    impl FmPanel {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
             true
@@ -205,48 +214,30 @@ define_class!(
             }
         }
 
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _e: &NSEvent) {
-            with_app(|a| {
-                if a.zen {
-                    set_zen(a, false);
-                    sync(a);
-                } else {
-                    start_drag(a);
-                }
-            });
-        }
-
-        #[unsafe(method(mouseDragged:))]
-        fn mouse_dragged(&self, _e: &NSEvent) {
-            with_app(drag_to);
-        }
-
-        #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _e: &NSEvent) {
-            with_app(end_drag);
-        }
-    }
-);
-
-// Panel that does not take focus from the app you are reading in. Used for the toolbar and the mask.
-define_class!(
-    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "FocusMaskPanel"]
-    struct FmPanel;
-
-    impl FmPanel {
-        // The mask handles mouse events here, so the first click works while another app is active.
+        // Mouse events are handled here, so the first click works while another app is active.
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, e: &NSEvent) {
-            let is_mask = APP.with(|c| {
-                c.borrow().as_ref().is_some_and(|a| std::ptr::eq(self, &*a.mask) || a.others.iter().any(|o| std::ptr::eq(self, &**o)))
+            // 1: a window that selects or moves the area, 2: the zen window.
+            let role = APP.with(|c| {
+                c.borrow().as_ref().map_or(0, |a| {
+                    let is = |w: &FmPanel| std::ptr::eq(self, w);
+                    if is(&a.zen_win) {
+                        2
+                    } else if is(&a.mask) || is(&a.select) || a.others.iter().any(|o| is(o)) {
+                        1
+                    } else {
+                        0
+                    }
+                })
             });
-            match e.r#type() {
-                NSEventType::LeftMouseDown if is_mask => with_app(start_drag),
-                NSEventType::LeftMouseDragged if is_mask => with_app(drag_to),
-                NSEventType::LeftMouseUp if is_mask => with_app(end_drag),
+            match (e.r#type(), role) {
+                (NSEventType::LeftMouseDown, 1) => with_app(start_drag),
+                (NSEventType::LeftMouseDragged, 1) => with_app(drag_to),
+                (NSEventType::LeftMouseUp, 1) => with_app(end_drag),
+                (NSEventType::LeftMouseDown, 2) => with_app(|a| {
+                    set_zen(a, false);
+                    sync(a);
+                }),
                 _ => unsafe { msg_send![super(self), sendEvent: e] },
             }
         }
@@ -314,16 +305,42 @@ fn area(a: &App) -> NSRect {
 
 // Moves the visible area to the cursor when following.
 fn update(a: &mut App, force: bool) {
-    if a.follow {
-        let m = NSEvent::mouseLocation();
-        if !force && m.x == a.last_mouse.x && m.y == a.last_mouse.y {
-            return;
-        }
-        a.last_mouse = m;
-        a.cx = a.lock_x.unwrap_or(m.x);
-        a.cy = m.y;
+    let m = NSEvent::mouseLocation();
+    if !force && m.x == a.last_mouse.x && m.y == a.last_mouse.y {
+        return;
     }
-    layout(a);
+    a.last_mouse = m;
+    if a.follow {
+        (a.cx, a.cy) = (a.lock_x.unwrap_or(m.x), m.y);
+    }
+    if a.follow || force {
+        layout(a);
+    }
+    focus(a);
+}
+
+// Keys go to focusmask while the mouse is outside the area, and to the app below while it is inside.
+fn focus(a: &App) {
+    if a.zen || a.drag.is_some() {
+        return;
+    }
+    let inside = a.visible && contains(area(a), NSEvent::mouseLocation());
+    let win = match (a.mode, a.visible) {
+        (true, _) => Some(&a.select),
+        (false, true) => Some(&a.mask),
+        _ => None,
+    };
+    match win.filter(|_| !inside) {
+        Some(w) if !w.isKeyWindow() => w.makeKeyWindow(),
+        Some(_) => {}
+        // Deactivating gives the keys back to the app in front.
+        None => {
+            let app = NSApplication::sharedApplication(mtm());
+            if app.isActive() {
+                app.deactivate();
+            }
+        }
+    }
 }
 
 fn layout(a: &mut App) {
@@ -351,7 +368,7 @@ fn layout(a: &mut App) {
     let dimmed = dimmed.CGPath();
     CATransaction::begin();
     CATransaction::setDisableActions(true);
-    for l in [&**a.dim, &**a.glow_clip, &*a.glow_box, &*a.glow] {
+    for l in [&**a.dim, &**a.glow_clip, &*a.glow_box, &*a.glow, &**a.edge] {
         l.setFrame(rect(0.0, 0.0, sw, sh));
     }
     a.dim.setPath(Some(&dimmed));
@@ -362,14 +379,38 @@ fn layout(a: &mut App) {
     a.glow_box.setOpacity(((a.opacity - 0.7) / 0.3).clamp(0.0, 1.0));
     a.glow_clip.setPath(Some(&dimmed));
     a.glow.setShadowPath(Some(&hole.CGPath()));
+    // A 1 pt stroke is centered on its path, so the path sits 0.5 pt outside the hole.
+    let edge = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+        rect(x - 0.5, y - 0.5, a.w + 1.0, a.h + 1.0),
+        RADIUS + 0.5,
+        RADIUS + 0.5,
+    );
+    a.edge.setPath(Some(&edge.CGPath()));
+    a.edge.setOpacity(a.opacity);
+    // The select window takes clicks everywhere except inside the area, where they reach the app below.
+    let sf = a.select.frame();
+    let r = area(a);
+    let (hx, hy) = (r.origin.x + r.size.width - sf.origin.x, r.origin.y - sf.origin.y);
+    let handle = NSBezierPath::bezierPathWithOvalInRect(rect(hx - HANDLE / 2.0, hy - HANDLE / 2.0, HANDLE, HANDLE));
+    let catch = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sf.size.width, sf.size.height));
+    if a.visible {
+        let hole = rect(r.origin.x - sf.origin.x, r.origin.y - sf.origin.y, r.size.width, r.size.height);
+        catch.appendBezierPath(&NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(hole, RADIUS, RADIUS).bezierPathByReversingPath());
+        catch.appendBezierPath(&handle);
+    }
+    a.catch.setPath(Some(&catch.CGPath()));
+    a.handle.setPath(Some(&handle.CGPath()));
+    a.handle.setHidden(!a.visible);
     CATransaction::commit();
 }
 
 // Drag inside the area moves it; drag outside selects a new area, like Cmd+Shift+5.
 fn start_drag(a: &mut App) {
     let start = NSEvent::mouseLocation();
-    // With the mask off there is no area to move, so every drag selects a new one.
-    let moving = (a.visible && contains(area(a), start)).then(|| NSPoint::new(a.cx, a.cy));
+    // Only the handle moves the area. With the mask off there is no area, so every drag selects a new one.
+    let r = area(a);
+    let on_handle = (start.x - r.origin.x - r.size.width).hypot(start.y - r.origin.y) <= HANDLE / 2.0 + 2.0;
+    let moving = (a.mode && a.visible && on_handle).then(|| NSPoint::new(a.cx, a.cy));
     if moving.is_some() { NSCursor::closedHandCursor() } else { NSCursor::crosshairCursor() }.set();
     a.drag = Some(Drag { start, moving, follow: a.follow, changed: false });
     a.follow = false;
@@ -416,7 +457,7 @@ fn drag_to(a: &mut App) {
 
 // Windows, timer, toolbar buttons and menu bar icon follow the current state.
 fn sync(a: &mut App) {
-    let next = if (a.visible || a.mode) && a.follow && a.drag.is_none() && !a.zen { 0.0 } else { f64::MAX };
+    let next = if (a.visible || a.mode) && a.drag.is_none() && !a.zen { 0.0 } else { f64::MAX };
     unsafe { CFRunLoopTimerSetNextFireDate(a.timer, next) };
     for (b, on) in a.toggles.iter().zip([a.visible, a.follow && a.lock_x.is_none(), a.lock_x.is_some(), a.all, a.quiet, a.zen]) {
         let color = if on { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
@@ -443,6 +484,7 @@ fn sync(a: &mut App) {
     let button = a.status.button(mtm()).unwrap();
     button.setImage(Some(&symbol(if a.visible { "eye.fill" } else { "eye" })));
     button.highlight(a.mode);
+    focus(a);
 }
 
 // Dims every display except the one with the area, when that option is on.
@@ -534,10 +576,6 @@ fn set_zen(a: &mut App, on: bool) {
             zen_slide(a, false);
             unsafe { CFRunLoopTimerSetNextFireDate(a.zen_timer, CFAbsoluteTimeGetCurrent() + ZEN_SLIDE) };
         }
-        if a.mode {
-            a.select.orderFrontRegardless();
-            a.select.makeKeyWindow();
-        }
         return;
     }
     if !unsafe { CGPreflightScreenCaptureAccess() } {
@@ -575,9 +613,7 @@ fn set_zen(a: &mut App, on: bool) {
 
 fn set_mode(a: &mut App, on: bool) {
     a.mode = on;
-    let app = NSApplication::sharedApplication(mtm());
     if on {
-        a.prev_app = NSWorkspace::sharedWorkspace().frontmostApplication();
         a.visible = true;
         // Select window and toolbar go on the display under the cursor.
         let m = NSEvent::mouseLocation();
@@ -587,17 +623,10 @@ fn set_mode(a: &mut App, on: bool) {
         a.toolbar.setFrameOrigin(NSPoint::new(s.origin.x + (s.size.width - tw) / 2.0, s.origin.y + 80.0));
         layout(a);
         sync(a);
-        a.select.makeKeyWindow();
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
         NSCursor::crosshairCursor().set();
     } else {
         a.drag = None;
         NSCursor::arrowCursor().set();
-        // Give focus back only if the user did not already click another app.
-        if let Some(p) = a.prev_app.take().filter(|_| app.isActive()) {
-            p.activateWithOptions(NSApplicationActivationOptions::empty());
-        }
     }
 }
 
@@ -655,6 +684,8 @@ fn symbol(name: &str) -> Retained<NSImage> {
 fn setup(win: &NSWindow, level: isize) {
     unsafe { win.setReleasedWhenClosed(false) };
     win.setHidesOnDeactivate(false);
+    // No zoom when a window appears.
+    win.setAnimationBehavior(NSWindowAnimationBehavior::None);
     win.setOpaque(false);
     win.setHasShadow(false);
     win.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -666,20 +697,6 @@ fn setup(win: &NSWindow, level: isize) {
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
     win.contentView().unwrap().setWantsLayer(true);
-}
-
-fn new_window(frame: NSRect, level: isize) -> Retained<FmWindow> {
-    let win: Retained<FmWindow> = unsafe {
-        msg_send![
-            FmWindow::alloc(mtm()),
-            initWithContentRect: frame,
-            styleMask: NSWindowStyleMask::Borderless,
-            backing: NSBackingStoreType::Buffered,
-            defer: false
-        ]
-    };
-    setup(&win, level);
-    win
 }
 
 fn new_panel(frame: NSRect, level: isize) -> Retained<FmPanel> {
@@ -741,7 +758,7 @@ fn build_toolbar(target: &Target, opacity: f32) -> Toolbar {
     stack.addArrangedSubview(&NSTextField::labelWithString(&NSString::from_str("Opacity  \u{2190} \u{2192}"), mtm));
     stack.addArrangedSubview(&slider);
 
-    let hint = NSTextField::labelWithString(&NSString::from_str("Drag to select  \u{00b7}  drag area to move  \u{00b7}  \u{2191} \u{2193} height  \u{00b7}  Esc"), mtm);
+    let hint = NSTextField::labelWithString(&NSString::from_str("Drag to select  \u{00b7}  drag the handle to move  \u{00b7}  \u{2191} \u{2193} height  \u{00b7}  Esc"), mtm);
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
     stack.addArrangedSubview(&hint);
@@ -818,19 +835,32 @@ fn main() {
     let glow = CALayer::new();
     glow.setShadowColor(Some(&NSColor::whiteColor().CGColor()));
     glow.setShadowOpacity(0.25);
-    glow.setShadowRadius(14.0);
+    glow.setShadowRadius(28.0);
     glow.setShadowOffset(NSSize::new(0.0, 0.0));
     let glow_clip = CAShapeLayer::new();
     let glow_box = CALayer::new();
     unsafe { glow_box.setMask(Some(&glow_clip)) };
     glow_box.addSublayer(&glow);
     mask_layer.addSublayer(&glow_box);
+    let edge = CAShapeLayer::new();
+    edge.setFillColor(None);
+    edge.setStrokeColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.35).CGColor()));
+    edge.setLineWidth(1.0);
+    mask_layer.addSublayer(&edge);
 
-    let select = new_window(rect(0.0, 0.0, 100.0, 100.0), 26);
-    // macOS passes clicks on fully clear pixels to the app below; a nearly clear background keeps them here.
-    select.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.01)));
+    let select = new_panel(rect(0.0, 0.0, 100.0, 100.0), 26);
+    let select_layer = select.contentView().unwrap().layer().unwrap();
+    // macOS passes clicks on fully clear pixels to the app below; a nearly clear fill keeps them here.
+    let catch = CAShapeLayer::new();
+    catch.setFillColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.01).CGColor()));
+    select_layer.addSublayer(&catch);
+    let handle = CAShapeLayer::new();
+    handle.setFillColor(Some(&NSColor::blackColor().CGColor()));
+    handle.setStrokeColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.8).CGColor()));
+    handle.setLineWidth(1.5);
+    select_layer.addSublayer(&handle);
 
-    let zen_win = new_window(rect(0.0, 0.0, 100.0, 100.0), 28);
+    let zen_win = new_panel(rect(0.0, 0.0, 100.0, 100.0), 28);
     // Nearly clear, so the window still takes clicks while the dark background fades.
     zen_win.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.01)));
     let zen_layer = zen_win.contentView().unwrap().layer().unwrap();
@@ -874,8 +904,11 @@ fn main() {
         glow,
         glow_box,
         glow_clip,
+        edge,
         others: Vec::new(),
         select,
+        catch,
+        handle,
         zen_win,
         zen_bg,
         zen_img,
@@ -885,7 +918,6 @@ fn main() {
         slider: tb.slider,
         status,
         _target: target,
-        prev_app: None,
         cx: m.x,
         cy: m.y,
         w,
