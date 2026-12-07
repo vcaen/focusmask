@@ -4,12 +4,12 @@ use std::ptr::null_mut;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationActivationPolicy, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSCursor, NSEvent, NSEventType, NSFont, NSImage, NSPanel,
     NSResponder,
-    NSScreen, NSSlider, NSStackView, NSStatusBar, NSStatusItem, NSTextField,
+    NSScreen, NSSlider, NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSView, NSAutoresizingMaskOptions,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
@@ -38,7 +38,8 @@ Keys and clicks reach focusmask while the mouse is outside the area, and the app
 below while it is inside. When on, outside the area:
   click              open settings
   drag               select a new area
-Settings shows a toolbar at the bottom of the screen. In settings, outside the area:
+When on, the menu bar shows which of mask, follow, vertical, quiet and zen are on;
+settings shows the full toolbar at the bottom. In settings, outside the area:
   drag               select a new area
   drag the handle    move the area (the round handle at its bottom right corner)
   click              close settings
@@ -139,6 +140,10 @@ struct App {
     // Buttons for: mask, follow, lock, all displays, quiet, zen.
     toggles: Vec<Retained<NSButton>>,
     slider: Retained<NSSlider>,
+    // Toolbar background, and the views shown in settings only (close, all displays, opacity, hint, quit).
+    bar_bg: Retained<NSVisualEffectView>,
+    bar_stack: Retained<NSStackView>,
+    bar_extras: Vec<Retained<NSView>>,
     status: Retained<NSStatusItem>,
     _target: Retained<Target>,
     // Visible area: center and size, in global screen coordinates.
@@ -158,6 +163,8 @@ struct App {
     mode: bool,
     zen: bool,
     drag: Option<Drag>,
+    // Frame and menu bar height of the display whose menu bar is under the mouse.
+    menu_hover: Option<(NSRect, f64)>,
     last_mouse: NSPoint,
     timer: *mut c_void,
 }
@@ -303,6 +310,12 @@ fn area(a: &App) -> NSRect {
     rect(a.cx - a.w / 2.0, a.cy - a.h / 2.0, a.w, a.h)
 }
 
+// The area on whole points, so the zen copy keeps one image pixel per screen pixel and stays sharp.
+fn zen_rect(a: &App) -> NSRect {
+    let r = area(a);
+    rect(r.origin.x.round(), r.origin.y.round(), r.size.width.round(), r.size.height.round())
+}
+
 // Moves the visible area to the cursor when following.
 fn update(a: &mut App, force: bool) {
     let m = NSEvent::mouseLocation();
@@ -320,11 +333,33 @@ fn update(a: &mut App, force: bool) {
 }
 
 // Keys go to focusmask while the mouse is outside the area, and to the app below while it is inside.
-fn focus(a: &App) {
+// Height of the menu bar at the top of a display.
+fn menu_bar(s: &NSScreen) -> f64 {
+    let (f, v) = (s.frame(), s.visibleFrame());
+    (f.origin.y + f.size.height - v.origin.y - v.size.height).max(24.0)
+}
+
+fn focus(a: &mut App) {
     if a.zen || a.drag.is_some() {
         return;
     }
-    let inside = a.visible && contains(area(a), NSEvent::mouseLocation());
+    // The menu bar stays clickable: while the mouse is on it, the mask leaves it clear, and macOS
+    // passes clicks on clear pixels to the menu bar. Setting ignoresMouseEvents back to false would
+    // also catch clicks inside the area, so it is only used on the other displays, which have no hole.
+    let m = NSEvent::mouseLocation();
+    let hover = NSScreen::screens(mtm()).iter().find_map(|s| {
+        let f = s.frame();
+        let (top, bar) = (f.origin.y + f.size.height, menu_bar(&s));
+        (m.x >= f.origin.x && m.x < f.origin.x + f.size.width && m.y >= top - bar && m.y <= top).then_some((f, bar))
+    });
+    if hover != a.menu_hover {
+        a.menu_hover = hover;
+        layout(a);
+        for o in &a.others {
+            o.setIgnoresMouseEvents(hover.is_some());
+        }
+    }
+    let inside = a.visible && contains(area(a), m);
     let win = match (a.mode, a.visible) {
         (true, _) => Some(&a.select),
         (false, true) => Some(&a.mask),
@@ -346,10 +381,11 @@ fn focus(a: &App) {
 fn layout(a: &mut App) {
     let p = NSPoint::new(a.cx, a.cy);
     let mut f = a.mask.frame();
-    if !contains(f, p) {
-        // The area is on another display: move the mask there.
-        if let Some(s) = NSScreen::screens(mtm()).iter().find(|s| contains(s.frame(), p)) {
-            f = s.frame();
+    // Match the mask to the display under the area. Its frame changes when the area moves
+    // to another display, or when a display is plugged in or changes resolution.
+    if let Some(s) = NSScreen::screens(mtm()).iter().map(|s| s.frame()).find(|s| contains(*s, p)) {
+        if s != f {
+            f = s;
             a.mask.setFrame_display(f, true);
             place_others(a);
         }
@@ -362,7 +398,9 @@ fn layout(a: &mut App) {
     let x = a.cx - f.origin.x - a.w / 2.0;
     let y = a.cy - f.origin.y - a.h / 2.0;
     let hole = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(x, y, a.w, a.h), RADIUS, RADIUS);
-    let dimmed = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sw, sh));
+    // Menu bar height to leave clear on a display, while the mouse is on that menu bar.
+    let clear = |frame: NSRect| a.menu_hover.filter(|(h, _)| *h == frame).map_or(0.0, |(_, bar)| bar);
+    let dimmed = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sw, sh - clear(f)));
     // Reversed so the hole stays empty with the non-zero rule that shadow paths use.
     dimmed.appendBezierPath(&hole.bezierPathByReversingPath());
     let dimmed = dimmed.CGPath();
@@ -392,7 +430,7 @@ fn layout(a: &mut App) {
     let r = area(a);
     let (hx, hy) = (r.origin.x + r.size.width - sf.origin.x, r.origin.y - sf.origin.y);
     let handle = NSBezierPath::bezierPathWithOvalInRect(rect(hx - HANDLE / 2.0, hy - HANDLE / 2.0, HANDLE, HANDLE));
-    let catch = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sf.size.width, sf.size.height));
+    let catch = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sf.size.width, sf.size.height - clear(sf)));
     if a.visible {
         let hole = rect(r.origin.x - sf.origin.x, r.origin.y - sf.origin.y, r.size.width, r.size.height);
         catch.appendBezierPath(&NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(hole, RADIUS, RADIUS).bezierPathByReversingPath());
@@ -459,13 +497,29 @@ fn drag_to(a: &mut App) {
 fn sync(a: &mut App) {
     let next = if (a.visible || a.mode) && a.drag.is_none() && !a.zen { 0.0 } else { f64::MAX };
     unsafe { CFRunLoopTimerSetNextFireDate(a.timer, next) };
+    let (light, dark) = (NSColor::colorWithWhite_alpha(0.8, 1.0), NSColor::colorWithWhite_alpha(0.45, 1.0));
     for (b, on) in a.toggles.iter().zip([a.visible, a.follow && a.lock_x.is_none(), a.lock_x.is_some(), a.all, a.quiet, a.zen]) {
-        let color = if on { NSColor::controlAccentColor() } else { NSColor::secondaryLabelColor() };
+        // Settings uses the accent color; when on, the toolbar is light grey (active) and dark grey.
+        let color = match (on, a.mode) {
+            (true, true) => NSColor::controlAccentColor(),
+            (false, true) => NSColor::secondaryLabelColor(),
+            (true, false) => light.clone(),
+            (false, false) => dark.clone(),
+        };
         b.setContentTintColor(Some(&color));
     }
     a.slider.setDoubleValue(a.opacity as f64);
+    // When on, the toolbar only shows the mode toggles, with no background.
+    a.bar_bg.setHidden(!a.mode);
+    a.toolbar.setHasShadow(a.mode);
+    for v in &a.bar_extras {
+        v.setHidden(!a.mode);
+    }
+    a.toolbar.setContentSize(a.bar_stack.fittingSize());
+    place_toolbar(a);
     let edit = a.mode && !a.zen;
-    let wins: [(&NSWindow, bool); 3] = [(&a.mask, a.visible), (&a.select, edit), (&a.toolbar, edit)];
+    let bar = (a.mode || a.visible) && !a.zen;
+    let wins: [(&NSWindow, bool); 3] = [(&a.mask, a.visible), (&a.select, edit), (&a.toolbar, bar)];
     for (win, show) in wins {
         if show {
             win.orderFrontRegardless();
@@ -485,6 +539,22 @@ fn sync(a: &mut App) {
     button.setImage(Some(&symbol(if a.visible { "eye.fill" } else { "eye" })));
     button.highlight(a.mode);
     focus(a);
+}
+
+// Settings: toolbar at the bottom of the display under the cursor. On: at the top of the display with the area.
+fn place_toolbar(a: &App) {
+    let s = if a.mode { a.select.frame() } else { a.mask.frame() };
+    let size = a.toolbar.frame().size;
+    let y = if a.mode {
+        s.origin.y + 80.0
+    } else {
+        // Centered on the menu bar.
+        let top = s.origin.y + s.size.height;
+        let screen = NSScreen::screens(mtm()).iter().find(|x| x.frame() == s);
+        let bar = screen.map_or(0.0, |x| top - x.visibleFrame().origin.y - x.visibleFrame().size.height);
+        top - bar / 2.0 - size.height / 2.0
+    };
+    a.toolbar.setFrameOrigin(NSPoint::new(s.origin.x + (s.size.width - size.width) / 2.0, y));
 }
 
 // Dims every display except the one with the area, when that option is on.
@@ -541,8 +611,10 @@ fn animate(layer: &CALayer, key: &str, from: &AnyObject, to: &AnyObject) {
 // Slides the zen copy from the area to the middle of the display (or back) and fades the dark background.
 fn zen_slide(a: &App, to_middle: bool) {
     let f = a.zen_win.frame();
-    let over_area = NSPoint::new(a.cx - f.origin.x, a.cy - f.origin.y);
-    let middle = NSPoint::new(f.size.width / 2.0, f.size.height / 2.0);
+    // The layer's anchor is its bottom-left corner, so these points are whole-point corners.
+    let r = zen_rect(a);
+    let over_area = NSPoint::new(r.origin.x - f.origin.x, r.origin.y - f.origin.y);
+    let middle = NSPoint::new(((f.size.width - r.size.width) / 2.0).round(), ((f.size.height - r.size.height) / 2.0).round());
     let (from, to, dark_from, dark_to) = match to_middle {
         true => (over_area, middle, 0.0, 0.95),
         false => (middle, over_area, 0.95, 0.0),
@@ -551,7 +623,7 @@ fn zen_slide(a: &App, to_middle: bool) {
     CATransaction::setDisableActions(true);
     a.zen_bg.setFrame(rect(0.0, 0.0, f.size.width, f.size.height));
     a.zen_bg.setOpacity(dark_to);
-    a.zen_img.setBounds(rect(0.0, 0.0, a.w, a.h));
+    a.zen_img.setBounds(rect(0.0, 0.0, r.size.width, r.size.height));
     a.zen_img.setPosition(to);
     let (from, to) = unsafe { (NSValue::valueWithPoint(from), NSValue::valueWithPoint(to)) };
     animate(&a.zen_img, "position", &from, &to);
@@ -589,7 +661,7 @@ fn set_zen(a: &mut App, on: bool) {
     // Hide the toolbar so it is not in the screenshot.
     a.select.orderOut(None);
     a.toolbar.orderOut(None);
-    let r = area(a);
+    let r = zen_rect(a);
     // screencapture uses top-left coordinates from the main display.
     let top = NSScreen::screens(mtm()).firstObject().map_or(0.0, |s| s.frame().size.height);
     let region = format!("{},{},{},{}", r.origin.x, top - r.origin.y - r.size.height, r.size.width, r.size.height);
@@ -619,8 +691,6 @@ fn set_mode(a: &mut App, on: bool) {
         let m = NSEvent::mouseLocation();
         let s = NSScreen::screens(mtm()).iter().map(|s| s.frame()).find(|f| contains(*f, m)).unwrap_or(a.mask.frame());
         a.select.setFrame_display(s, true);
-        let tw = a.toolbar.frame().size.width;
-        a.toolbar.setFrameOrigin(NSPoint::new(s.origin.x + (s.size.width - tw) / 2.0, s.origin.y + 80.0));
         layout(a);
         sync(a);
         NSCursor::crosshairCursor().set();
@@ -717,6 +787,9 @@ struct Toolbar {
     win: Retained<FmPanel>,
     toggles: Vec<Retained<NSButton>>,
     slider: Retained<NSSlider>,
+    bg: Retained<NSVisualEffectView>,
+    stack: Retained<NSStackView>,
+    extras: Vec<Retained<NSView>>,
 }
 
 // Dark rounded bar, like the Cmd+Shift+5 screenshot bar.
@@ -730,10 +803,13 @@ fn build_toolbar(target: &Target, opacity: f32) -> Toolbar {
         let b = unsafe { NSButton::buttonWithImage_target_action(&symbol(icon), Some(target), Some(sel!(act:)), mtm) };
         b.setBordered(false);
         b.setTag(id as isize);
+        // No focus ring, and keys reach the window instead of the button.
+        b.setRefusesFirstResponder(true);
         b.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         b
     };
-    stack.addArrangedSubview(&icon_button("xmark.circle.fill", MODE));
+    let close = icon_button("xmark.circle.fill", MODE);
+    stack.addArrangedSubview(&close);
 
     let mut toggles = Vec::new();
     for (id, title, icon) in [
@@ -749,25 +825,36 @@ fn build_toolbar(target: &Target, opacity: f32) -> Toolbar {
         };
         b.setBordered(false);
         b.setTag(id as isize);
+        // No focus ring, and keys reach the window instead of the button.
+        b.setRefusesFirstResponder(true);
         stack.addArrangedSubview(&b);
         toggles.push(b);
     }
 
     let slider = unsafe { NSSlider::sliderWithValue_minValue_maxValue_target_action(opacity as f64, MIN_OPACITY as f64, 1.0, Some(target), Some(sel!(slide:)), mtm) };
     slider.widthAnchor().constraintEqualToConstant(110.0).setActive(true);
-    stack.addArrangedSubview(&NSTextField::labelWithString(&NSString::from_str("Opacity  \u{2190} \u{2192}"), mtm));
+    let opacity_label = NSTextField::labelWithString(&NSString::from_str("Opacity  \u{2190} \u{2192}"), mtm);
+    stack.addArrangedSubview(&opacity_label);
     stack.addArrangedSubview(&slider);
 
     let hint = NSTextField::labelWithString(&NSString::from_str("Drag to select  \u{00b7}  drag the handle to move  \u{00b7}  \u{2191} \u{2193} height  \u{00b7}  Esc"), mtm);
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
     stack.addArrangedSubview(&hint);
-    stack.addArrangedSubview(&icon_button("power", QUIT));
+    let quit = icon_button("power", QUIT);
+    stack.addArrangedSubview(&quit);
+    let extras: Vec<Retained<NSView>> = vec![
+        (*close).retain().into_super().into_super(),
+        (*toggles[3]).retain().into_super().into_super(),
+        (*opacity_label).retain().into_super().into_super(),
+        (*slider).retain().into_super().into_super(),
+        (*hint).retain().into_super().into_super(),
+        (*quit).retain().into_super().into_super(),
+    ];
 
     let size = stack.fittingSize();
     let frame = rect(0.0, 0.0, size.width, size.height);
     let win = new_panel(frame, 27);
-    win.setHasShadow(true);
     let bar = NSVisualEffectView::initWithFrame(mtm.alloc(), frame);
     bar.setMaterial(NSVisualEffectMaterial::HUDWindow);
     bar.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
@@ -778,10 +865,18 @@ fn build_toolbar(target: &Target, opacity: f32) -> Toolbar {
     layer.setCornerRadius(12.0);
     layer.setMasksToBounds(true);
     stack.setFrame(frame);
-    bar.addSubview(&stack);
-    bar.layoutSubtreeIfNeeded();
-    win.setContentView(Some(&bar));
-    Toolbar { win, toggles, slider }
+    // The background is a sibling of the buttons, so it can be hidden on its own.
+    let root = NSView::initWithFrame(mtm.alloc(), frame);
+    root.setAppearance(NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref());
+    // The background and buttons follow the window size, which changes between on and settings.
+    let fill = NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+    bar.setAutoresizingMask(fill);
+    stack.setAutoresizingMask(fill);
+    root.addSubview(&bar);
+    root.addSubview(&stack);
+    root.layoutSubtreeIfNeeded();
+    win.setContentView(Some(&root));
+    Toolbar { win, toggles, slider, bg: bar, stack, extras }
 }
 
 fn arg<T: std::str::FromStr>(v: Option<String>, name: &str) -> T {
@@ -869,6 +964,7 @@ fn main() {
     zen_layer.addSublayer(&zen_bg);
     let zen_img = CALayer::new();
     zen_img.setContentsGravity(unsafe { kCAGravityResizeAspect });
+    zen_img.setAnchorPoint(NSPoint::new(0.0, 0.0));
     zen_img.setCornerRadius(RADIUS);
     zen_img.setMasksToBounds(true);
     zen_layer.addSublayer(&zen_img);
@@ -916,6 +1012,9 @@ fn main() {
         toolbar: tb.win,
         toggles: tb.toggles,
         slider: tb.slider,
+        bar_bg: tb.bg,
+        bar_stack: tb.stack,
+        bar_extras: tb.extras,
         status,
         _target: target,
         cx: m.x,
@@ -932,6 +1031,7 @@ fn main() {
         mode: false,
         zen: false,
         drag: None,
+        menu_hover: None,
         last_mouse: NSPoint::new(f64::NAN, f64::NAN),
         timer,
     };

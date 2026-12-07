@@ -52,8 +52,8 @@ To start focusmask when you log in, add it in **System Settings → General → 
 Ctrl+Option+Z steps through three states:
 
 1. **Off:** nothing on screen.
-2. **On:** the mask is on.
-3. **Settings:** the mask is on, the toolbar shows, and you can select or move the area.
+2. **On:** the mask is on, and the menu bar shows which of mask, follow, vertical, quiet and zen are on (light grey: on, dark grey: off).
+3. **Settings:** the mask is on, the full toolbar shows at the bottom of the screen, and you can select or move the area.
 
 In both on and settings, the mouse position decides who gets your keys and clicks:
 
@@ -199,7 +199,7 @@ swift icon/make-icon.swift
 
 ## Limits
 
-- **Menu bar and Dock:** while the mask is on, it covers the menu bar and the Dock, so a click there opens settings.
+- **Dock:** while the mask is on, it covers the Dock, so a click there opens settings. The menu bar stays clickable: it shows at full brightness while the mouse is on it.
 - **Clicks near the hole edge:** the inner shadow makes a few points around the inside edge of the hole catch clicks.
 - **Settings remembered:** focusmask does not save settings between launches. Use the command line options to change the defaults.
 - **Quiet:** it does nothing until you add the two Shortcuts, and a missing Shortcut fails without a message.
