@@ -52,7 +52,7 @@ To start focusmask when you log in, add it in **System Settings → General → 
 Ctrl+Option+Z steps through three states:
 
 1. **Off:** nothing on screen.
-2. **On:** the mask is on, and the menu bar shows which of mask, follow, vertical, quiet and zen are on (light grey: on, dark grey: off).
+2. **On:** the mask is on, and the menu bar shows which of mask, follow, vertical, quiet and zen are on (light grey: on, dark grey: off). On a display with a notch, these indicators sit on both sides of the notch, on a black background.
 3. **Settings:** the mask is on, the full toolbar shows at the bottom of the screen, and you can select or move the area.
 
 In both on and settings, the mouse position decides who gets your keys and clicks:
@@ -74,8 +74,16 @@ When the mask is on:
 In settings:
 
 - **Drag outside the area:** selects a new area. With the mask off, a drag anywhere selects a new area and turns the mask back on.
-- **Drag the round handle at the bottom right corner of the area:** moves the area.
 - **Click outside the area:** closes settings and keeps the mask on.
+
+In both:
+
+- **Drag just outside an edge or corner of the area:** resizes the area. The cursor shows a resize arrow there.
+
+The round handle at the bottom right corner of the area shows while the mouse is near it:
+
+- **Drag the handle:** moves the area.
+- **Click the handle:** turns full follow on or off. Full follow keeps the cursor on the handle, and the handle is light grey while it is on.
 
 Dragging a new area turns following off, so the area stays where you put it.
 
@@ -85,7 +93,7 @@ Dragging a new area turns following off, so the area stays where you put it.
 | --- | --- |
 | F | Mask and area on / off |
 | V | Vertical follow on / off (follows the cursor up and down only) |
-| C | Full follow on / off (follows every cursor movement) |
+| C | Full follow on / off (follows every cursor movement, with the cursor on the handle) |
 | D | Dim all displays on / off |
 | N | Quiet (Do Not Disturb while the mask is on) on / off |
 | Z | Zen on / off |
@@ -188,6 +196,7 @@ focusmask uses a few native macOS features and no helper processes:
 - **Mask:** a borderless panel above all windows. Core Animation draws the dim layer with a rounded hole, its shadow and the glow.
 - **Clicks:** macOS sends clicks on fully clear pixels to the window below, so clicks inside the hole reach your app, while the dimmed part catches clicks.
 - **Focus:** the mask is a non-activating panel, so clicking it does not take focus from the app you read in.
+- **Cursor:** the private `SetsCursorInBackground` connection property lets focusmask show the hand and resize cursors while another app is in front.
 - **Following:** a 120 Hz run loop timer moves the area, and it runs only while following is on.
 - **Zen:** `screencapture` copies the area, and two Core Animation layers slide the copy and fade the background.
 

@@ -7,7 +7,7 @@ use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSCursor, NSEvent, NSEventType, NSFont, NSImage, NSPanel,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSCursor, NSCursorFrameResizeDirections, NSCursorFrameResizePosition, NSEvent, NSEventType, NSFont, NSImage, NSPanel,
     NSResponder,
     NSScreen, NSSlider, NSStackView, NSStatusBar, NSStatusItem, NSTextField, NSView, NSAutoresizingMaskOptions,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
@@ -41,8 +41,12 @@ below while it is inside. When on, outside the area:
 When on, the menu bar shows which of mask, follow, vertical, quiet and zen are on;
 settings shows the full toolbar at the bottom. In settings, outside the area:
   drag               select a new area
-  drag the handle    move the area (the round handle at its bottom right corner)
   click              close settings
+In both, just outside an edge or corner of the area:
+  drag               resize the area
+On the round handle at the area's bottom right corner (shown when the mouse is near):
+  drag               move the area
+  click              full follow on / off (light grey while on; it keeps the cursor on the handle)
 Keys, when on or in settings, with the mouse outside the area:
   F                  mask and area on / off (a new area turns them on)
   V                  vertical follow on / off: follow the cursor up and down only (default)
@@ -98,13 +102,19 @@ const MIN_OPACITY: f32 = 0.5;
 const ZEN_SLIDE: f64 = 0.15;
 // Corner radius of the hole in the mask and of the zen copy.
 const RADIUS: f64 = 10.0;
-// Diameter of the round handle that moves the area in settings.
+// Diameter of the round handle at the area's bottom right corner.
 const HANDLE: f64 = 18.0;
+// The handle shows while the mouse is this close to it.
+const HANDLE_NEAR: f64 = 60.0;
+// Width of the band just outside the area's edges that resizes it.
+const EDGE: f64 = 8.0;
 
 struct Drag {
     start: NSPoint,
-    // Some(area center at start): the drag moves the area. None: it selects a new area.
+    // Some(area center at start): the drag started on the handle and moves the area. None: it selects a new area.
     moving: Option<NSPoint>,
+    // Some(edges, area at start): the drag started on an edge band and resizes the area.
+    resize: Option<((f64, f64), NSRect)>,
     // Follow state before the drag, restored after a plain click.
     follow: bool,
     changed: bool,
@@ -165,6 +175,11 @@ struct App {
     drag: Option<Drag>,
     // Frame and menu bar height of the display whose menu bar is under the mouse.
     menu_hover: Option<(NSRect, f64)>,
+    // The mouse is on the handle or an edge, which show their own cursor.
+    grip_hover: bool,
+    handle_near: bool,
+    // Black notch-shaped background of the menu bar indicators, on a display with a notch.
+    bar_notch: Retained<CAShapeLayer>,
     last_mouse: NSPoint,
     timer: *mut c_void,
 }
@@ -281,6 +296,7 @@ extern "C" {
     fn CFRunLoopTimerSetNextFireDate(t: *mut c_void, date: f64);
     fn CFAbsoluteTimeGetCurrent() -> f64;
     static kCFRunLoopCommonModes: *const c_void;
+    static kCFBooleanTrue: *const c_void;
 }
 
 // ---- Screen Recording permission, needed by zen ----
@@ -288,6 +304,9 @@ extern "C" {
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    // Private: lets this app set the cursor while another app is in front.
+    fn _CGSDefaultConnection() -> i32;
+    fn CGSSetConnectionProperty(cid: i32, target: i32, key: *const c_void, value: *const c_void) -> i32;
 }
 
 const fn fourcc(s: &[u8; 4]) -> u32 {
@@ -324,7 +343,11 @@ fn update(a: &mut App, force: bool) {
     }
     a.last_mouse = m;
     if a.follow {
-        (a.cx, a.cy) = (a.lock_x.unwrap_or(m.x), m.y);
+        (a.cx, a.cy) = match a.lock_x {
+            Some(x) => (x, m.y),
+            // Full follow keeps the cursor on the handle, at the area's bottom right corner.
+            None => (m.x - a.w / 2.0, m.y + a.h / 2.0),
+        };
     }
     if a.follow || force {
         layout(a);
@@ -359,7 +382,29 @@ fn focus(a: &mut App) {
             o.setIgnoresMouseEvents(hover.is_some());
         }
     }
-    let inside = a.visible && contains(area(a), m);
+    // The app in front sets its own cursor on each mouse move, so the cursor is set again on each move.
+    // Full follow holds the area by the handle, so it shows the closed hand.
+    let edge = edges(a, m);
+    let grip = if on_handle(a, m) {
+        Some(if a.follow && a.lock_x.is_none() { NSCursor::closedHandCursor() } else { NSCursor::openHandCursor() })
+    } else {
+        (edge != (0.0, 0.0)).then(|| resize_cursor(edge))
+    };
+    match &grip {
+        Some(c) => c.set(),
+        None if a.grip_hover => if a.mode { NSCursor::crosshairCursor() } else { NSCursor::arrowCursor() }.set(),
+        None => {}
+    }
+    a.grip_hover = grip.is_some();
+    let r = area(a);
+    let near = (m.x - r.origin.x - r.size.width).hypot(m.y - r.origin.y) < HANDLE_NEAR;
+    if near != a.handle_near {
+        // Outside a disabled transaction, so the handle fades in and out.
+        a.handle_near = near;
+        a.handle.setOpacity(if near { 1.0 } else { 0.0 });
+    }
+    // Full follow keeps the cursor on the area's corner, so it counts as inside.
+    let inside = a.visible && (contains(area(a), m) || (a.follow && a.lock_x.is_none()));
     let win = match (a.mode, a.visible) {
         (true, _) => Some(&a.select),
         (false, true) => Some(&a.mask),
@@ -425,42 +470,100 @@ fn layout(a: &mut App) {
     );
     a.edge.setPath(Some(&edge.CGPath()));
     a.edge.setOpacity(a.opacity);
+    let oval = |x: f64, y: f64| NSBezierPath::bezierPathWithOvalInRect(rect(x - HANDLE / 2.0, y - HANDLE / 2.0, HANDLE, HANDLE));
+    a.handle.setPath(Some(&oval(x + a.w, y).CGPath()));
+    a.handle.setHidden(!a.visible);
     // The select window takes clicks everywhere except inside the area, where they reach the app below.
     let sf = a.select.frame();
     let r = area(a);
-    let (hx, hy) = (r.origin.x + r.size.width - sf.origin.x, r.origin.y - sf.origin.y);
-    let handle = NSBezierPath::bezierPathWithOvalInRect(rect(hx - HANDLE / 2.0, hy - HANDLE / 2.0, HANDLE, HANDLE));
     let catch = NSBezierPath::bezierPathWithRect(rect(0.0, 0.0, sf.size.width, sf.size.height - clear(sf)));
     if a.visible {
         let hole = rect(r.origin.x - sf.origin.x, r.origin.y - sf.origin.y, r.size.width, r.size.height);
         catch.appendBezierPath(&NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(hole, RADIUS, RADIUS).bezierPathByReversingPath());
-        catch.appendBezierPath(&handle);
+        catch.appendBezierPath(&oval(r.origin.x + r.size.width - sf.origin.x, r.origin.y - sf.origin.y));
     }
     a.catch.setPath(Some(&catch.CGPath()));
-    a.handle.setPath(Some(&handle.CGPath()));
-    a.handle.setHidden(!a.visible);
     CATransaction::commit();
 }
 
 // Drag inside the area moves it; drag outside selects a new area, like Cmd+Shift+5.
+fn on_handle(a: &App, p: NSPoint) -> bool {
+    let r = area(a);
+    a.visible && (p.x - r.origin.x - r.size.width).hypot(p.y - r.origin.y) <= HANDLE / 2.0 + 2.0
+}
+
+// Which edges of the area the point is just outside of: x -1 left, 1 right; y -1 bottom, 1 top; 0 none.
+fn edges(a: &App, p: NSPoint) -> (f64, f64) {
+    let r = area(a);
+    let (l, b, rt, t) = (r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height);
+    if !a.visible || contains(r, p) || p.x < l - EDGE || p.x >= rt + EDGE || p.y < b - EDGE || p.y >= t + EDGE {
+        return (0.0, 0.0);
+    }
+    let side = |v: f64, lo: f64, hi: f64| if v < lo { -1.0 } else if v >= hi { 1.0 } else { 0.0 };
+    (side(p.x, l, rt), side(p.y, b, t))
+}
+
+fn resize_cursor((x, y): (f64, f64)) -> Retained<NSCursor> {
+    use NSCursorFrameResizePosition as P;
+    let pos = match (x as i8, y as i8) {
+        (-1, 1) => P::TopLeft,
+        (1, 1) => P::TopRight,
+        (-1, -1) => P::BottomLeft,
+        (1, -1) => P::BottomRight,
+        (-1, _) => P::Left,
+        (1, _) => P::Right,
+        (_, 1) => P::Top,
+        _ => P::Bottom,
+    };
+    // Frame resize cursors exist from macOS 15; macOS 14 gets the older edge cursors.
+    if <NSCursor as objc2::ClassType>::class().responds_to(sel!(frameResizeCursorFromPosition:inDirections:)) {
+        NSCursor::frameResizeCursorFromPosition_inDirections(pos, NSCursorFrameResizeDirections::All)
+    } else if y == 0.0 {
+        #[allow(deprecated)]
+        NSCursor::resizeLeftRightCursor()
+    } else {
+        #[allow(deprecated)]
+        NSCursor::resizeUpDownCursor()
+    }
+}
+
 fn start_drag(a: &mut App) {
     let start = NSEvent::mouseLocation();
     // Only the handle moves the area. With the mask off there is no area, so every drag selects a new one.
-    let r = area(a);
-    let on_handle = (start.x - r.origin.x - r.size.width).hypot(start.y - r.origin.y) <= HANDLE / 2.0 + 2.0;
-    let moving = (a.mode && a.visible && on_handle).then(|| NSPoint::new(a.cx, a.cy));
-    if moving.is_some() { NSCursor::closedHandCursor() } else { NSCursor::crosshairCursor() }.set();
-    a.drag = Some(Drag { start, moving, follow: a.follow, changed: false });
+    let moving = on_handle(a, start).then(|| NSPoint::new(a.cx, a.cy));
+    let edge = edges(a, start);
+    let resize = (moving.is_none() && edge != (0.0, 0.0)).then(|| (edge, area(a)));
+    match (moving, resize) {
+        (Some(_), _) => NSCursor::closedHandCursor(),
+        (_, Some((e, _))) => resize_cursor(e),
+        _ => NSCursor::crosshairCursor(),
+    }
+    .set();
+    a.drag = Some(Drag { start, moving, resize, follow: a.follow, changed: false });
     a.follow = false;
     sync(a);
 }
 
 fn end_drag(a: &mut App) {
     let Some(d) = a.drag.take() else { return };
-    if d.changed {
+    // focus() sets the hand or resize cursor again when the mouse is still on the handle or an edge.
+    a.grip_hover = false;
+    if d.changed && d.resize.is_some() {
+        // A resize keeps following on; vertical follow keeps the area's new center.
+        a.follow = d.follow;
+        a.lock_x = a.lock_x.map(|_| a.cx);
+    } else if d.changed {
         a.lock_x = None;
     } else {
         a.follow = d.follow;
+    }
+    if d.moving.is_some() && !d.changed {
+        // A click on the handle turns full follow on or off.
+        (a.follow, a.lock_x) = (!(a.follow && a.lock_x.is_none()), None);
+        if a.mode { NSCursor::crosshairCursor() } else { NSCursor::arrowCursor() }.set();
+        sync(a);
+        update(a, true);
+        return;
     }
     match (a.mode, d.changed) {
         (false, false) => set_mode(a, true), // click outside the area while on: open settings
@@ -475,7 +578,24 @@ fn drag_to(a: &mut App) {
     let Some(d) = a.drag.as_mut() else { return };
     let m = NSEvent::mouseLocation();
     if let Some(c) = d.moving {
+        NSCursor::closedHandCursor().set();
         (a.cx, a.cy) = (c.x + m.x - d.start.x, c.y + m.y - d.start.y);
+    } else if let Some(((ex, ey), r)) = d.resize {
+        resize_cursor((ex, ey)).set();
+        // Each dragged edge follows the mouse, and the opposite edge stays.
+        let (dx, dy) = (m.x - d.start.x, m.y - d.start.y);
+        let (mut l, mut b, mut rt, mut t) = (r.origin.x, r.origin.y, r.origin.x + r.size.width, r.origin.y + r.size.height);
+        match ex as i8 {
+            -1 => l = (l + dx).min(rt - MIN_SIZE),
+            1 => rt = (rt + dx).max(l + MIN_SIZE),
+            _ => {}
+        }
+        match ey as i8 {
+            -1 => b = (b + dy).min(t - MIN_SIZE),
+            1 => t = (t + dy).max(b + MIN_SIZE),
+            _ => {}
+        }
+        (a.cx, a.cy, a.w, a.h) = ((l + rt) / 2.0, (b + t) / 2.0, rt - l, t - b);
     } else {
         let (w, h) = ((m.x - d.start.x).abs(), (m.y - d.start.y).abs());
         // A plain click keeps the current area.
@@ -509,13 +629,15 @@ fn sync(a: &mut App) {
         b.setContentTintColor(Some(&color));
     }
     a.slider.setDoubleValue(a.opacity as f64);
+    // The handle is light grey while full follow is on. A click keeps the state from before it.
+    let full = a.drag.as_ref().map_or(a.follow, |d| d.follow) && a.lock_x.is_none();
+    a.handle.setFillColor(Some(&NSColor::colorWithWhite_alpha(if full { 0.8 } else { 0.0 }, 1.0).CGColor()));
     // When on, the toolbar only shows the mode toggles, with no background.
     a.bar_bg.setHidden(!a.mode);
     a.toolbar.setHasShadow(a.mode);
     for v in &a.bar_extras {
         v.setHidden(!a.mode);
     }
-    a.toolbar.setContentSize(a.bar_stack.fittingSize());
     place_toolbar(a);
     let edit = a.mode && !a.zen;
     let bar = (a.mode || a.visible) && !a.zen;
@@ -544,17 +666,66 @@ fn sync(a: &mut App) {
 // Settings: toolbar at the bottom of the display under the cursor. On: at the top of the display with the area.
 fn place_toolbar(a: &App) {
     let s = if a.mode { a.select.frame() } else { a.mask.frame() };
+    let screen = NSScreen::screens(mtm()).iter().find(|x| x.frame() == s);
+    // On the menu bar of a display with a notch, the bar splits around the notch:
+    // Mask, Follow and Vertical on the left, Quiet and Zen on the right.
+    // Only the widths of the side areas are used, whatever their coordinate space.
+    let notch = screen.as_ref().filter(|x| !a.mode && x.safeAreaInsets().top > 0.0).map(|x| {
+        let left = s.origin.x + x.auxiliaryTopLeftArea().size.width;
+        (left, s.origin.x + s.size.width - x.auxiliaryTopRightArea().size.width - left)
+    });
+    let (split, pad) = (&a.toggles[2], 12.0);
+    // f32::MAX is NSStackViewSpacingUseDefault.
+    a.bar_stack.setCustomSpacing_afterView(notch.map_or(f32::MAX as f64, |(_, w)| w + 2.0 * pad), split);
+    a.toolbar.setContentSize(a.bar_stack.fittingSize());
+    a.bar_notch.setHidden(notch.is_none());
     let size = a.toolbar.frame().size;
-    let y = if a.mode {
-        s.origin.y + 80.0
-    } else {
-        // Centered on the menu bar.
-        let top = s.origin.y + s.size.height;
-        let screen = NSScreen::screens(mtm()).iter().find(|x| x.frame() == s);
-        let bar = screen.map_or(0.0, |x| top - x.visibleFrame().origin.y - x.visibleFrame().size.height);
-        top - bar / 2.0 - size.height / 2.0
+    let centered = s.origin.x + (s.size.width - size.width) / 2.0;
+    if a.mode {
+        a.toolbar.setFrameOrigin(NSPoint::new(centered, s.origin.y + 80.0));
+        return;
+    }
+    let Some(screen) = screen else { return };
+    let (top, v) = (s.origin.y + s.size.height, screen.visibleFrame());
+    let bar = top - v.origin.y - v.size.height;
+    let x = match notch {
+        Some((left, _)) => {
+            a.bar_stack.layoutSubtreeIfNeeded();
+            let r = split.convertRect_toView(split.bounds(), None);
+            left - pad - (r.origin.x + r.size.width)
+        }
+        None => centered,
     };
-    a.toolbar.setFrameOrigin(NSPoint::new(s.origin.x + (s.size.width - size.width) / 2.0, y));
+    let y = top - bar / 2.0 - size.height / 2.0;
+    a.toolbar.setFrameOrigin(NSPoint::new(x, y));
+    if notch.is_some() {
+        // Black hides the menu bar items below. Like the notch, it is as tall as the menu bar,
+        // with round bottom corners and top corners that curve out into the top edge.
+        let (w, yb, f, r) = (size.width, top - bar - y, 6.0, 10.0);
+        let yt = yb + bar;
+        let p = NSPoint::new;
+        let path = NSBezierPath::bezierPath();
+        // Quarter-circle-like curve from the current point to `to`, bending at `corner`.
+        let curve = |from: NSPoint, corner: NSPoint, to: NSPoint| {
+            let k = 0.55;
+            let c1 = p(from.x + k * (corner.x - from.x), from.y + k * (corner.y - from.y));
+            let c2 = p(to.x + k * (corner.x - to.x), to.y + k * (corner.y - to.y));
+            path.curveToPoint_controlPoint1_controlPoint2(to, c1, c2);
+        };
+        path.moveToPoint(p(0.0, yt));
+        curve(p(0.0, yt), p(f, yt), p(f, yt - f));
+        path.lineToPoint(p(f, yb + r));
+        curve(p(f, yb + r), p(f, yb), p(f + r, yb));
+        path.lineToPoint(p(w - f - r, yb));
+        curve(p(w - f - r, yb), p(w - f, yb), p(w - f, yb + r));
+        path.lineToPoint(p(w - f, yt - f));
+        curve(p(w - f, yt - f), p(w - f, yt), p(w, yt));
+        path.closePath();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        a.bar_notch.setPath(Some(&path.CGPath()));
+        CATransaction::commit();
+    }
 }
 
 // Dims every display except the one with the area, when that option is on.
@@ -790,6 +961,7 @@ struct Toolbar {
     bg: Retained<NSVisualEffectView>,
     stack: Retained<NSStackView>,
     extras: Vec<Retained<NSView>>,
+    notch: Retained<CAShapeLayer>,
 }
 
 // Dark rounded bar, like the Cmd+Shift+5 screenshot bar.
@@ -876,7 +1048,13 @@ fn build_toolbar(target: &Target, opacity: f32) -> Toolbar {
     root.addSubview(&stack);
     root.layoutSubtreeIfNeeded();
     win.setContentView(Some(&root));
-    Toolbar { win, toggles, slider, bg: bar, stack, extras }
+    // Under the buttons: the black notch-shaped background, shown on a display with a notch.
+    root.setWantsLayer(true);
+    let notch = CAShapeLayer::new();
+    notch.setFillColor(Some(&NSColor::blackColor().CGColor()));
+    notch.setHidden(true);
+    root.layer().unwrap().insertSublayer_atIndex(&notch, 0);
+    Toolbar { win, toggles, slider, bg: bar, stack, extras, notch }
 }
 
 fn arg<T: std::str::FromStr>(v: Option<String>, name: &str) -> T {
@@ -942,6 +1120,11 @@ fn main() {
     edge.setStrokeColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.35).CGColor()));
     edge.setLineWidth(1.0);
     mask_layer.addSublayer(&edge);
+    let handle = CAShapeLayer::new();
+    handle.setFillColor(Some(&NSColor::blackColor().CGColor()));
+    handle.setStrokeColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.8).CGColor()));
+    handle.setLineWidth(1.5);
+    mask_layer.addSublayer(&handle);
 
     let select = new_panel(rect(0.0, 0.0, 100.0, 100.0), 26);
     let select_layer = select.contentView().unwrap().layer().unwrap();
@@ -949,11 +1132,6 @@ fn main() {
     let catch = CAShapeLayer::new();
     catch.setFillColor(Some(&NSColor::colorWithWhite_alpha(0.0, 0.01).CGColor()));
     select_layer.addSublayer(&catch);
-    let handle = CAShapeLayer::new();
-    handle.setFillColor(Some(&NSColor::blackColor().CGColor()));
-    handle.setStrokeColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.8).CGColor()));
-    handle.setLineWidth(1.5);
-    select_layer.addSublayer(&handle);
 
     let zen_win = new_panel(rect(0.0, 0.0, 100.0, 100.0), 28);
     // Nearly clear, so the window still takes clicks while the dark background fades.
@@ -979,6 +1157,13 @@ fn main() {
     unsafe {
         button.setTarget(Some(&target));
         button.setAction(Some(sel!(act:)));
+    }
+
+    // Without this, the app in front resets the cursor that the handle and settings set.
+    unsafe {
+        let cid = _CGSDefaultConnection();
+        let key = NSString::from_str("SetsCursorInBackground");
+        CGSSetConnectionProperty(cid, cid, Retained::as_ptr(&key).cast(), kCFBooleanTrue);
     }
 
     let timer = unsafe {
@@ -1032,6 +1217,9 @@ fn main() {
         zen: false,
         drag: None,
         menu_hover: None,
+        grip_hover: false,
+        handle_near: true,
+        bar_notch: tb.notch,
         last_mouse: NSPoint::new(f64::NAN, f64::NAN),
         timer,
     };
